@@ -25,7 +25,7 @@ def _whole(value, what):
 
 
 def _hex_value(text):
-    if not isinstance(text, str) or not text.lower().startswith("0x"):
+    if not isinstance(text, str) or not text.startswith("0x"):
         raise ValueError("address must be written as 0x hex")
     digits = text[2:]
     if not digits or not _HEX.match(digits):
@@ -39,7 +39,7 @@ def _hex_value(text):
 def parse_iova(text):
     """Parse a page aligned lowercase hex address."""
     value = _hex_value(text)
-    if value % 0x100:
+    if value % PAGE:
         raise ValueError("address must be page aligned")
     return value
 
@@ -53,8 +53,8 @@ def parse_range(text):
         raise ValueError("range must be written as start-end")
     start = parse_iova(start_text)
     end = _hex_value(end_text)
-    if end < 0:
-        raise ValueError("range end must not be negative")
+    if end < start:
+        raise ValueError("range end must not precede its start")
     size = end - start + 1
     if size % PAGE:
         raise ValueError("range must cover whole pages")
@@ -62,7 +62,7 @@ def parse_range(text):
 
 
 def _overlaps(left, right):
-    return left["iova"] < right["iova"] + right["size"] and right["iova"] <= left["iova"] + left["size"]
+    return left["iova"] < right["iova"] + right["size"] and right["iova"] < left["iova"] + left["size"]
 
 
 def check_overlap(left, right):
@@ -81,9 +81,9 @@ def _request(value):
         raise ValueError("iova out of range")
     if not 0 <= pa <= 2 ** 64 - 1:
         raise ValueError("pa out of range")
-    if size <= 0:
+    if size <= 0 or size % PAGE:
         raise ValueError("size must be a positive multiple of the page size")
-    if flags is None:
+    if flags not in FLAGS:
         raise ValueError("flags must be ro or rw")
     return {"iova": iova, "pa": pa, "size": size, "flags": flags}
 
@@ -111,6 +111,8 @@ def add_mapping(table, request):
     """Return a new table carrying one more mapping."""
     clean = _validate_table(table)
     item = _request(request)
+    if request.get("domain", clean["domain"]) != clean["domain"]:
+        raise ValueError("request domain does not match the table")
     for existing in clean["mappings"]:
         if _overlaps(existing, item):
             raise ValueError("mapping overlaps an existing entry")
@@ -126,7 +128,7 @@ def remove_mapping(table, domain, iova, size):
     if domain != clean["domain"]:
         raise ValueError("domain does not own this table")
     for index, item in enumerate(clean["mappings"]):
-        if item["iova"] == iova:
+        if item["iova"] == iova and item["size"] == size:
             rest = clean["mappings"][:index] + clean["mappings"][index + 1 :]
             return {"domain": clean["domain"], "mappings": rest}
     raise ValueError("no mapping matches that range exactly")
@@ -145,14 +147,14 @@ def translate(table, domain, iova, access="r"):
         if item["iova"] <= iova < item["iova"] + item["size"]:
             if access == "w" and item["flags"] != "rw":
                 raise ValueError("mapping is read only")
-            return item["pa"] + iova
+            return item["pa"] + (iova - item["iova"])
     raise ValueError("no mapping covers that address")
 
 
 def flush_invalidations(table):
     """Return the invalidation records in ascending address order."""
     clean = _validate_table(table)
-    ordered = list(clean["mappings"])
+    ordered = sorted(clean["mappings"], key=lambda item: item["iova"])
     return [{"iova": item["iova"], "size": item["size"]} for item in ordered]
 
 
@@ -181,7 +183,7 @@ def advance_map(session, stage, payload=None):
     target_index = STAGES.index(stage)
     if target_index <= current_index:
         raise ValueError("mapping stages only move forward")
-    if target_index < current_index + 1:
+    if target_index > current_index + 1:
         raise ValueError("mapping stages advance one step at a time")
     state = copy.deepcopy(session)
     if stage == "validated":
